@@ -1,0 +1,82 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  # vcpkg commit: must match the "baseline" in .buildenv/vcpkg-configuration.json
+  VCPKG_COMMIT: ee12231b20c95013c6638d845d04c91559a1d1ff
+  # alandtse/CommonLibSSE-NG commit (CommonLibSSE-NG 13.0.0). Change this to move the library.
+  COMMONLIB_COMMIT: bf27825961c932c940304317156c412cda8300a7
+  VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg-cache
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Fetch CommonLibSSE-NG at the pinned commit
+        shell: pwsh
+        run: |
+          # Fetched explicitly so it doesn't depend on which commit the submodule entry records.
+          $dir = '.buildenv/_deps/CommonLibSSE-NG'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          git -C $dir init
+          git -C $dir remote add origin https://github.com/alandtse/CommonLibSSE-NG.git
+          git -C $dir fetch --depth 1 origin $env:COMMONLIB_COMMIT
+          git -C $dir checkout FETCH_HEAD
+
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}\vcpkg-cache
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('.buildenv/vcpkg.json', '.buildenv/vcpkg-configuration.json') }}
+
+      - name: Set up vcpkg at the pinned commit
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          $dir = Join-Path $env:RUNNER_TEMP 'vcpkg'
+          git init $dir
+          git -C $dir remote add origin https://github.com/microsoft/vcpkg.git
+          git -C $dir fetch --depth 1 origin $env:VCPKG_COMMIT
+          git -C $dir checkout FETCH_HEAD
+          & "$dir\bootstrap-vcpkg.bat" -disableMetrics
+          "VCPKG_ROOT=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure
+        shell: pwsh
+        working-directory: .buildenv
+        run: |
+          # The base preset points VCPKG_OVERLAY_TRIPLETS at ./cmake, which isn't in the repo.
+          New-Item -ItemType Directory -Force -Path cmake | Out-Null
+          cmake --preset release
+
+      - name: Build
+        working-directory: .buildenv
+        run: cmake --build build/release
+
+      - name: Stage mod files
+        shell: pwsh
+        run: |
+          $dll = Get-ChildItem -Path .buildenv/build/release -Recurse -Filter PrecisionNpcAimFix.dll | Select-Object -First 1
+          if (-not $dll) { throw 'PrecisionNpcAimFix.dll was not produced' }
+          New-Item -ItemType Directory -Force -Path package/SKSE/Plugins | Out-Null
+          Copy-Item $dll.FullName package/SKSE/Plugins/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PrecisionNpcAimFix
+          path: package
+          if-no-files-found: error
